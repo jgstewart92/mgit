@@ -299,3 +299,8 @@ git-config(1) (the config file syntax).
 - Noll, Vo, Eastlake and Hansen, 2026, RFC 9923, "The FNV Non-Cryptographic Hash Algorithm" (FNV-1a, by Fowler,
   Noll and Vo, 1991).
 - Kounavis and Berry, 2005, "A Systematic Approach to Building High Performance Software-Based CRC Generators".
+
+## Licence
+
+mgit is released under the Mozilla Public License 2.0; the full text is in `LICENSE`. You may use it in any project,
+open or closed; changes to mgit's own files that you distribute must be published under the same licence.
