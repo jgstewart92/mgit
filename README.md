@@ -241,6 +241,11 @@ It needs, outside the repo: git as `/usr/bin/git`, with `git-upload-pack` and `g
 grep, diffutils, tar). One row inflates a 256 MiB blob under a 400 MB address-space limit, which an AddressSanitizer
 build cannot start under.
 
+A larger system test lives in `test/systest/`: a deterministic generator builds a synthetic repository of about 280
+commits (thousands of files, odd names, symlinks, binaries to 50 MiB, deltas, tags, merges), pushes it with mgit,
+clones it with mgit and git, and compares the clones over several rounds. It runs offline against a local stand-in
+remote by default; its README says how to point it at a real one.
+
 What it checks, by part:
 
 - Blob, tree and commit ids: the same files and changes give git's ids, symlinks, modes and odd names included.

@@ -39,7 +39,7 @@ in_mg() { (cd "$1" && shift && mg "$@"); }
 in_git() { (cd "$1" && shift && "$GIT" "$@"); }
 objpath() { printf '%s/.git/objects/%s/%s' "$1" "$(printf %s "$2" | cut -c1-2)" "$(printf %s "$2" | cut -c3-)"; }
 
-test_job058() {
+test_regressions() {
 export GIT_AUTHOR_DATE='1790000000 +0000' GIT_COMMITTER_DATE='1790000000 +0000'
 # Config grammar regressions found by the differential test against git.
 config_case() {
@@ -194,8 +194,8 @@ for t58_case in different-id same-id; do
 	same "058 fetch rejects colliding destinations $t58_case" "$t58_gs $(in_git "$t58_c/g" rev-parse refs/remotes/origin/x)" "$t58_ms $(in_git "$t58_c/m" rev-parse refs/remotes/origin/x)"
 done
 }
-if [ "${MGIT_TEST_058_ONLY:-}" = 1 ]; then
-    test_job058
+if [ "${MGIT_TEST_REGRESSIONS_ONLY:-}" = 1 ]; then
+    test_regressions
     printf 'pass %d  fail %d\n' "$pass" "$fail"
     exit $((fail > 0))
 fi
@@ -3178,6 +3178,6 @@ if cc -std=c23 -O2 -ffp-contract=off -I"$here/src" -o "$r6/slot" "$r6/slot.c" "$
 else
 	bad "the removal slot driver did not compile"
 fi
-test_job058
+test_regressions
 printf 'pass %d  fail %d\n' "$pass" "$fail"
 exit $((fail > 0))
