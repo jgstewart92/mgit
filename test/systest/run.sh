@@ -23,6 +23,8 @@
 #                         user@host:path) of an empty repository that takes the branch main and vX.Y.Z tags
 #   SYSTEST_REMOTE_HTTPS  the same repository over https, for two more clones a round (mgit's and git's); optional
 #   MGIT                  the mgit to test (default: built from this tree's src/ into SYSTEST_DIR)
+#   MATHKIT               the folder holding mathkit's mk_zlib.h and mk_sha.h, for building mgit (default: as test.sh
+#                         finds them)
 #   SYNTH                 the generator (default: built from synth.c into SYSTEST_DIR)
 #   GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL, GIT_COMMITTER_NAME, GIT_COMMITTER_EMAIL
 #                         who makes every commit and tag (default: a fixed synthetic identity)
@@ -33,6 +35,9 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
+if [ -z "${MATHKIT:-}" ]; then
+	if [ -f "$root/../mathkit/include/mk_zlib.h" ]; then MATHKIT=$root/../mathkit/include; else MATHKIT=$root/../mathkit; fi
+fi
 P=${SYSTEST_DIR:-$PWD/systest-work}
 mkdir -p "$P" && P=$(cd "$P" && pwd) || exit 1
 case $P in *[[:space:]:\'\"\\]*) echo "run.sh: SYSTEST_DIR must not hold blanks, quotes, backslashes or colons: $P" >&2; exit 2 ;; esac
@@ -74,7 +79,7 @@ tools() {
 	if [ -z "${MGIT:-}" ]; then
 		MGIT=$P/mgit
 		if [ ! -x "$MGIT" ] || [ -n "$(find "$root/src" -newer "$MGIT" -print -quit)" ]; then
-			cc -std=c23 -O2 -ffp-contract=off -Wall -Wextra -o "$MGIT" "$root"/src/*.c || die "building mgit"
+			cc -std=c23 -O2 -ffp-contract=off -Wall -Wextra -I"$MATHKIT" -o "$MGIT" "$root"/src/*.c || die "building mgit"
 		fi
 	fi
 	export SYNTH MGIT

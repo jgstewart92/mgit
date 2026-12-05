@@ -494,17 +494,17 @@ static void check_tree(struct ck *ck, const unsigned char tree[20], const char *
 	buf b = { 0 }, path = { 0 };
 	size_t mark = ck->ig.n;
 	unsigned mode;
-	sha1_ctx c;
+	mk_sha1_ctx c;
 	int type;
 
 	if (depth > TREE_DEPTH_MAX)
 		die("trees are nested more than %d deep", TREE_DEPTH_MAX);
-	sha1_init(&c);
-	sha1_update(&c, tree, 20);
-	sha1_update(&c, ctx, 20);
-	sha1_update(&c, &ign_dir, sizeof ign_dir);
-	sha1_update(&c, prefix, strlen(prefix));
-	sha1_final(&c, key);
+	mk_sha1_init(&c);
+	mk_sha1_update(&c, tree, 20);
+	mk_sha1_update(&c, ctx, 20);
+	mk_sha1_update(&c, &ign_dir, sizeof ign_dir);
+	mk_sha1_update(&c, prefix, strlen(prefix));
+	mk_sha1_final(&c, key);
 	if (!idset_add(&ck->trees_done, key))
 		return;
 	object_read_or_die(tree, &type, &b);
@@ -519,10 +519,10 @@ static void check_tree(struct ck *ck, const unsigned char tree[20], const char *
 			object_read_or_die(eid, &t, &gi);
 			ignore_push_text(&ck->ig, (char *)gi.p, prefix);
 			buf_free(&gi);
-			sha1_init(&c);
-			sha1_update(&c, sub_ctx, 20);
-			sha1_update(&c, eid, 20);
-			sha1_final(&c, sub_ctx);
+			mk_sha1_init(&c);
+			mk_sha1_update(&c, sub_ctx, 20);
+			mk_sha1_update(&c, eid, 20);
+			mk_sha1_final(&c, sub_ctx);
 		}
 	}
 	for (p = b.p; tree_next(&p, end, &mode, &name, &eid);) {

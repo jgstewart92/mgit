@@ -357,7 +357,9 @@ static char *tmp_pack_open(int *fd)
 	static int registered;
 	char *dir = path_join(git_dir, "objects/pack");
 
-	if (mkdir(dir, 0777) && errno != EEXIST)
+	if (!mkdir(dir, 0777))
+		disk_changed(dir);
+	else if (errno != EEXIST)
 		die("cannot create %s: %s", dir, strerror(errno));
 	if (!registered) {
 		atexit(tmp_cleanup);
@@ -408,8 +410,7 @@ static void recv_pack(int fd, int band, struct objlist *fresh)
 			if (b.p[0] == 1)
 				write_all(out, b.p + 1, b.len - 1, tmp_pack);
 			else if (b.p[0] == 2)
-				for (size_t k = 1; k < b.len; k++)
-					remote_putc(b.p[k]);
+				remote_write(b.p + 1, b.len - 1);
 			else if (b.p[0] == 3)
 				die("the remote reported an error: %.*s", (int)(b.len - 1 - (b.p[b.len - 1] == '\n')), (char *)b.p + 1);
 			else
@@ -794,6 +795,7 @@ int fetch_remote(const char *name, const char *required_ref)
 	struct spec *sp;
 	struct fupd *up = NULL;
 	struct objlist fresh = { 0 };
+	buf sn = { 0 }, dn = { 0 };
 	unsigned char (*want)[20], (*tips)[20];
 	char *url = remote_url(name, 0), *head = head_symref();
 	size_t nsp, i, k, nup = 0, cup = 0, nwant = 0;
@@ -875,13 +877,18 @@ int fetch_remote(const char *name, const char *required_ref)
 			rejected = 1;
 		else
 			ref_update(u->dst, u->r->id, have ? old : NULL);
-		fprintf(stderr, " %s %-17s %s -> %s%s%s%s\n", flag, what, short_ref(u->r->name), short_ref(u->dst),
+		sn.len = dn.len = 0;
+		buf_add_masked(&sn, short_ref(u->r->name));	/* a far side's ref name may hold any byte but a C0 control */
+		buf_add_masked(&dn, short_ref(u->dst));
+		fprintf(stderr, " %s %-17s %s -> %s%s%s%s\n", flag, what, (char *)sn.p, (char *)dn.p,
 			why ? "  (" : "", why ? why : "", why ? ")" : "");
 	}
 	if (required_ref && !advert_find(&s.adv, required_ref)) {
 		warning("the remote has no ref %s to pull", required_ref);
 		rejected = 1;
 	}
+	buf_free(&sn);
+	buf_free(&dn);
 	free(want);
 	free(tips);
 	free(fresh.v);

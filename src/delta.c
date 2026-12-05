@@ -436,13 +436,13 @@ struct out {
 	int fd;
 	const char *what;
 	buf b;
-	sha1_ctx sha;
+	mk_sha1_ctx sha;
 	uint64_t off;
 };
 
 static void out_add(struct out *o, const void *d, size_t n)
 {
-	sha1_update(&o->sha, d, n);
+	mk_sha1_update(&o->sha, d, n);
 	buf_add(&o->b, d, n);
 	o->off += n;
 	if (o->b.len >= 1 << 20) {
@@ -626,7 +626,7 @@ void pack_send_thin(int fd, const char *what, const struct objlist *objs, const 
 	memset(&w, 0, sizeof w);
 	w.o.fd = fd;
 	w.o.what = what;
-	sha1_init(&w.o.sha);
+	mk_sha1_init(&w.o.sha);
 	w.c = c;
 	w.ofs = ofs;
 	w.off = calloc(n + 1, sizeof *w.off);
@@ -650,7 +650,7 @@ void pack_send_thin(int fd, const char *what, const struct objlist *objs, const 
 		}
 		write_one(&w, by_send[i]);
 	}
-	sha1_final(&w.o.sha, sum);
+	mk_sha1_final(&w.o.sha, sum);
 	buf_add(&w.o.b, sum, 20);
 	w.o.off += 20;
 	write_all(fd, w.o.b.p, w.o.b.len, what);

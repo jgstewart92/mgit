@@ -1,12 +1,16 @@
 #ifndef MGIT_H
 #define MGIT_H
 
-#define MGIT_VERSION "6.2.1"
+#define MGIT_VERSION "6.2.3"
 
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+
+/* SHA-1, zlib and CRC-32 are mathkit's (mk_sha.h, mk_zlib.h; util.c also reads UTF-8 with mk_text.h): header-only C. */
+#include "mk_sha.h"
+#include "mk_zlib.h"
 
 enum { OBJ_COMMIT = 1, OBJ_TREE = 2, OBJ_BLOB = 3, OBJ_TAG = 4 };
 
@@ -66,12 +70,13 @@ struct repo_state {
 
 /*
  * util.c. die prints "mgit: " and its message on stderr and exits 128, as git's die does; warning and notice print
- * and return. Control characters in what they print are shown as ^X, since a message may quote a far side.
+ * and return. What they print is masked as remote_write masks text from a far side, which a message may quote:
+ * C0 controls as ^X, C1 controls and bytes that are not UTF-8 as \xHH.
  */
 void die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
 void warning(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void notice(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-void remote_putc(unsigned char c);
+void remote_write(const void *p, size_t n);
 void *xmalloc(size_t n);
 void *xrealloc(void *p, size_t n);
 char *xstrdup(const char *s);
@@ -90,23 +95,30 @@ int read_file(const char *path, buf *out);
 int read_link(const char *path, buf *out);
 void write_all(int fd, const void *d, size_t n, const char *what);
 int write_full(int fd, const void *d, size_t n);
+/*
+ * Power cuts, with few flushes. disk_changed(path) remembers the file system holding path (a file written there, or a
+ * name made, renamed or removed); disk_sync() flushes each one remembered with syncfs, which puts every earlier write
+ * and name on it on disk at once (other programs' too), then puts in place the objects object_write held back, and
+ * dies if a flush fails. A lock (a ref, the index, config) is renamed into place only after disk_sync(), so its bytes
+ * and every object it may name are on disk first. objects_on_disk() comes before a write that names an object and is
+ * no rename (a reflog line), as a write is not ordered after names; disk_done() puts everything on disk, before a
+ * command returns.
+ */
+void disk_changed(const char *path);
+void disk_sync(void);
+void objects_on_disk(void);
+void disk_done(void);
 void id_to_hex(const unsigned char id[20], char hex[41]);
 int hex_to_id(const char *hex, unsigned char id[20]);
 int is_hex(const char *s, size_t n);
 
-/* sha1.c */
-typedef struct {
-	uint32_t h[5];
-	uint64_t len;
-	unsigned char blk[64];
-} sha1_ctx;
-void sha1_init(sha1_ctx *c);
-void sha1_update(sha1_ctx *c, const void *d, size_t n);
-void sha1_final(sha1_ctx *c, unsigned char out[20]);
-
-/* zlib.c */
-uint32_t adler32(const unsigned char *p, size_t n);
-void zlib_store(buf *out, const unsigned char *in, size_t n);
+/*
+ * util.c: mk_zlib.h's streams on a buf, which grows through xrealloc, so only running out of memory dies.
+ * zlib_inflate_prefix inflates the zlib stream at the start of in[0..n), appending at most max bytes to out and leaving
+ * what out held alone; 0 with *used the stream's length, Adler-32 trailer included, or -1 for a bad header, bad data,
+ * an Adler-32 mismatch, input that ends inside the stream or output past max (out may then hold part of the output).
+ * zlib_inflate is that with no limit, for input that must be exactly one stream. out stays NUL-terminated.
+ */
 void zlib_compress(buf *out, const unsigned char *in, size_t n);
 int zlib_inflate(buf *out, const unsigned char *in, size_t n);
 int zlib_inflate_prefix(buf *out, const unsigned char *in, size_t n, size_t max, size_t *used);
@@ -131,6 +143,8 @@ int loose_read(const unsigned char id[20], int *type, buf *out);
 void object_check(const unsigned char id[20], int type, const buf *b);
 void object_read_or_die(const unsigned char id[20], int *type, buf *out);
 int object_exists(const unsigned char id[20]);
+size_t objects_held(void);
+size_t objects_place(void);
 int object_by_prefix(const char *hex, size_t n, unsigned char id[20]);
 
 /* main.c */
@@ -261,7 +275,6 @@ void walk(const unsigned char (*tips)[20], size_t ntips, struct idset *seen, str
 int descends(const unsigned char tip[20], const unsigned char anc[20]);
 
 /* packwrite.c */
-uint32_t crc32_update(uint32_t crc, const void *d, size_t n);
 void idx_build(buf *out, const struct objlist *objs, const uint64_t *offs, const uint32_t *crcs, const unsigned char sum[20]);
 void pack_send(int fd, const char *what, const struct objlist *objs, uint64_t *offs, uint32_t *crcs, unsigned char sum[20]);
 

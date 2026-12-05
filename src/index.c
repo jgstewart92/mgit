@@ -161,7 +161,7 @@ int index_read(struct files *out, uint32_t stamp[2])
 	unsigned char check[20];
 	uint32_t version, count, i;
 	struct stat st;
-	sha1_ctx c;
+	mk_sha1_ctx c;
 	buf b = { 0 };
 
 	/* The stamp is taken before reading, so a concurrent rewrite can only make entries look racy. */
@@ -181,9 +181,9 @@ int index_read(struct files *out, uint32_t stamp[2])
 	count = get32(b.p + 8);
 	if (version != 2 && version != 3)
 		die("%s has index version %u; mgit reads versions 2 and 3", path, version);
-	sha1_init(&c);
-	sha1_update(&c, b.p, b.len - 20);
-	sha1_final(&c, check);
+	mk_sha1_init(&c);
+	mk_sha1_update(&c, b.p, b.len - 20);
+	mk_sha1_final(&c, check);
 	if (memcmp(b.p + b.len - 20, zero, 20) && memcmp(b.p + b.len - 20, check, 20))
 		die("%s is corrupt (checksum mismatch)", path);
 	p = b.p + 12;
@@ -256,7 +256,7 @@ void index_write(const struct files *f)
 {
 	char *path = path_join(git_dir, "index"), *lock = xmalloc(strlen(path) + 6);
 	unsigned char sum[20];
-	sha1_ctx c;
+	mk_sha1_ctx c;
 	buf b = { 0 };
 	size_t i;
 	int fd;
@@ -295,16 +295,19 @@ void index_write(const struct files *f)
 		buf_add(&b, e->path, len);
 		buf_add(&b, "\0\0\0\0\0\0\0\0", 8 - (62 + len) % 8);
 	}
-	sha1_init(&c);
-	sha1_update(&c, b.p, b.len);
-	sha1_final(&c, sum);
+	mk_sha1_init(&c);
+	mk_sha1_update(&c, b.p, b.len);
+	mk_sha1_final(&c, sum);
 	buf_add(&b, sum, 20);
 	write_all(fd, b.p, b.len, lock);
-	if (fsync(fd) || close(fd))
+	if (close(fd))
 		die("cannot write %s: %s", lock, strerror(errno));
+	disk_changed(lock);
+	disk_sync();	/* its bytes and every object it names on disk before it is put in place */
 	if (rename(lock, path))
 		die("cannot rename %s: %s", lock, strerror(errno));
 	lock_done(lock);
+	disk_changed(path);
 	buf_free(&b);
 	free(lock);
 	free(path);

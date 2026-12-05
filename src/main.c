@@ -56,41 +56,105 @@ static int usage(void)
 	return 129;
 }
 
-static void create_file(const char *path, const char *text)
+/* g/name holding text: written to g/name.lock (one an init cut short left is overwritten), flushed, renamed. */
+static void init_file(const char *g, const char *name, const char *text)
 {
-	int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+	char *path = path_join(g, name), *lock = xmalloc(strlen(path) + 6);
+	int fd;
 
+	sprintf(lock, "%s.lock", path);
+	fd = open(lock, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
 	if (fd < 0)
-		die("cannot create %s: %s", path, strerror(errno));
-	write_all(fd, text, strlen(text), path);
+		die("cannot create %s: %s", lock, strerror(errno));
+	write_all(fd, text, strlen(text), lock);
 	if (close(fd))
 		die("cannot write %s: %s", path, strerror(errno));
+	disk_changed(lock);
+	disk_sync();
+	if (rename(lock, path))
+		die("cannot write %s: %s", path, strerror(errno));
+	disk_changed(path);
+	free(lock);
+	free(path);
 }
 
-/* An empty repository in dir (made if need be), on branch main; returns its git directory's absolute path. */
-char *repo_init(const char *dir)
+/* Whether g/name holds a ref (head: "ref: refs/..." or an object id) or, for config, anything at all. */
+static int init_has(const char *g, const char *name, int head)
+{
+	char *path = path_join(g, name);
+	buf b = { 0 };
+	int r = !read_file(path, &b) && b.len &&
+		(!head || (b.len >= 10 && !memcmp(b.p, "ref: refs/", 10)) || (b.len >= 40 && is_hex((char *)b.p, 40)));
+
+	buf_free(&b);
+	free(path);
+	return r;
+}
+
+static int init_isdir(const char *g, const char *name)
+{
+	char *path = path_join(g, name);
+	struct stat st;
+	int r = !stat(path, &st) && S_ISDIR(st.st_mode);
+
+	free(path);
+	return r;
+}
+
+/* What an empty repository at g lacks: its folders, HEAD when it holds no ref, config when it is empty or missing. */
+static void init_fill(const char *g)
 {
 	static const char *const dirs[] = { "objects", "refs", "refs/heads", "refs/tags" };
-	char *g, *p, abs[PATH_MAX];
 	size_t i;
 
-	if (mkdir(dir, 0777) && errno != EEXIST)
-		die("cannot create %s: %s", dir, strerror(errno));
-	g = path_join(dir, ".git");
-	if (mkdir(g, 0777))
-		die("cannot create %s: %s", g, strerror(errno));
 	for (i = 0; i < sizeof dirs / sizeof *dirs; i++) {
-		p = path_join(g, dirs[i]);
-		if (mkdir(p, 0777))
+		char *p = path_join(g, dirs[i]);
+
+		if (!mkdir(p, 0777))
+			disk_changed(p);
+		else if (errno != EEXIST)
 			die("cannot create %s: %s", p, strerror(errno));
 		free(p);
 	}
-	p = path_join(g, "HEAD");
-	create_file(p, "ref: refs/heads/main\n");
-	free(p);
-	p = path_join(g, "config");
-	create_file(p, "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n");
-	free(p);
+	if (!init_has(g, "HEAD", 1))
+		init_file(g, "HEAD", "ref: refs/heads/main\n");
+	if (!init_has(g, "config", 0))
+		init_file(g, "config", "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n");
+}
+
+/*
+ * An empty repository in dir (made if need be), on branch main; returns its git directory's absolute path. The
+ * repository is made whole in dir/.git.mgit-init, flushed, and renamed to .git, so a power cut leaves either no .git
+ * or all of it (and a .git.mgit-init that the next init takes up). A .git that git does not take for a repository (no
+ * HEAD, an empty one, no objects or refs folder: an init cut short, by an older mgit or another program) is
+ * finished in place; any other .git is refused.
+ */
+char *repo_init(const char *dir)
+{
+	char *g, *t, abs[PATH_MAX];
+	struct stat st;
+
+	if (!mkdir(dir, 0777))
+		disk_changed(dir);
+	else if (errno != EEXIST)
+		die("cannot create %s: %s", dir, strerror(errno));
+	g = path_join(dir, ".git");
+	if (!lstat(g, &st)) {
+		if (!S_ISDIR(st.st_mode) || (init_has(g, "HEAD", 1) && init_isdir(g, "objects") && init_isdir(g, "refs")))
+			die("cannot create %s: %s", g, strerror(EEXIST));
+		init_fill(g);
+	} else {
+		t = path_join(dir, ".git.mgit-init");
+		if (mkdir(t, 0777) && errno != EEXIST)
+			die("cannot create %s: %s", t, strerror(errno));
+		init_fill(t);
+		disk_sync();
+		if (rename(t, g))
+			die("cannot rename %s to %s: %s", t, g, strerror(errno));
+		disk_changed(g);
+		free(t);
+	}
+	disk_sync();
 	if (!realpath(g, abs))
 		die("cannot resolve %s: %s", g, strerror(errno));
 	free(g);
@@ -459,6 +523,7 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[1], cmds[i].name)) {
 			int r = cmds[i].fn(argc - 1, argv + 1);
 
+			disk_done();	/* all on disk when it returns, held objects (hash-object -w, write-tree) in place */
 			if (fflush(stdout) || ferror(stdout))
 				die("cannot write output: %s", strerror(errno));
 			return r;

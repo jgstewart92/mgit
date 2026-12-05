@@ -232,24 +232,14 @@ static uint64_t delta_size(const unsigned char **pp, const unsigned char *end)
 }
 
 /*
- * Rebuilds an object from its base and a git delta (gitformat-pack, "Deltified representation"): the base's and the
- * result's sizes, then copy-from-base and insert-literal instructions. -1 when the delta does not fit its base, runs
- * past its end or does not give exactly the stated size.
+ * Runs a git delta's instructions (gitformat-pack, "Deltified representation") from p to end against base: with out,
+ * appends what they give to it; with out NULL, only checks them. -1 when an instruction is cut short or is 0, copies
+ * from past the base's end, or would give more than dst bytes, or when they give fewer.
  */
-static int apply_delta(const buf *base, const buf *delta, buf *out)
+static int delta_run(const buf *base, const unsigned char *p, const unsigned char *end, uint64_t dst, buf *out)
 {
-	const unsigned char *p = delta->p, *end = delta->p + delta->len;
-	uint64_t src = delta_size(&p, end), dst = delta_size(&p, end);
+	uint64_t len = 0;
 
-	/*
-	 * each instruction is at least one byte and gives at most 0xFFFFFF (a copy's three size bytes), so a larger dst
-	 * cannot be met: refuse it before allocating
-	 */
-	if (src != base->len || dst == UINT64_MAX || dst > SIZE_MAX - 1 || dst / 0xFFFFFF > (uint64_t)(end - p))
-		return -1;
-	out->len = 0;
-	buf_grow(out, (size_t)dst);
-	out->p[0] = 0;	/* NUL-terminated even when nothing is added (dst 0) */
 	while (p < end) {
 		unsigned char c = *p++;
 
@@ -271,19 +261,42 @@ static int apply_delta(const buf *base, const buf *delta, buf *out)
 				}
 			if (!size)
 				size = 0x10000;
-			if (off > base->len || size > base->len - off || size > dst - out->len)
+			if (off > base->len || size > base->len - off || size > dst - len)
 				return -1;
-			buf_add(out, base->p + off, (size_t)size);
+			if (out)
+				buf_add(out, base->p + off, (size_t)size);
+			len += size;
 		} else if (c) {
-			if ((size_t)(end - p) < c || c > dst - out->len)
+			if ((size_t)(end - p) < c || c > dst - len)
 				return -1;
-			buf_add(out, p, c);
+			if (out)
+				buf_add(out, p, c);
 			p += c;
+			len += c;
 		} else {
 			return -1;
 		}
 	}
-	return out->len == dst ? 0 : -1;
+	return len == dst ? 0 : -1;
+}
+
+/*
+ * Rebuilds an object from its base and a git delta: the base's and the result's sizes, then the instructions. -1 when
+ * the delta does not fit its base, runs past its end or does not give exactly the stated size. The result's size is a
+ * claim from elsewhere, so the instructions are checked to give exactly that many bytes, from within the base, before
+ * anything is allocated for it.
+ */
+static int apply_delta(const buf *base, const buf *delta, buf *out)
+{
+	const unsigned char *p = delta->p, *end = delta->p + delta->len;
+	uint64_t src = delta_size(&p, end), dst = delta_size(&p, end);
+
+	if (src != base->len || dst == UINT64_MAX || dst > SIZE_MAX - 1 || delta_run(base, p, end, dst, NULL))
+		return -1;
+	out->len = 0;
+	buf_grow(out, (size_t)dst);
+	out->p[0] = 0;	/* NUL-terminated even when nothing is added (dst 0) */
+	return delta_run(base, p, end, dst, out);
 }
 
 /*
@@ -328,14 +341,22 @@ static int ix_find(const unsigned char id[20], uint64_t *off)
 	return 0;
 }
 
+/*
+ * The most bytes deflate gives for each byte it reads: a 258-byte match in two bits, a one-bit length code and a
+ * one-bit distance code (RFC 1951, 3.2.5 and 3.2.7). An entry's stated size is a claim from elsewhere; one that the
+ * bytes left in the pack could not give is refused before anything is inflated.
+ */
+#define DEFLATE_MAX_RATIO 1032
+
 /* The inflated payload of the entry starting at q, which must be exactly size bytes. */
 static int inflate_entry(const struct pack *p, const unsigned char *q, uint64_t size, buf *out)
 {
-	size_t used;
+	size_t used, left = (size_t)(p->data + p->data_len - 20 - q);
 
 	out->len = 0;
-	return zlib_inflate_prefix(out, q, (size_t)(p->data + p->data_len - 20 - q), (size_t)size, &used) ||
-	       out->len != size ? -1 : 0;
+	if (size / DEFLATE_MAX_RATIO > left)
+		return -1;
+	return zlib_inflate_prefix(out, q, left, (size_t)size, &used) || out->len != size ? -1 : 0;
 }
 
 /* The pack that holds id, first in the list, and where; NULL when none does. */
@@ -553,11 +574,11 @@ void pack_prefix(const char *hex, size_t n, void (*found)(const unsigned char id
 static int sum_ok(const unsigned char *d, size_t n, const unsigned char want[20])
 {
 	unsigned char got[20];
-	sha1_ctx c;
+	mk_sha1_ctx c;
 
-	sha1_init(&c);
-	sha1_update(&c, d, n);
-	sha1_final(&c, got);
+	mk_sha1_init(&c);
+	mk_sha1_update(&c, d, n);
+	mk_sha1_final(&c, got);
 	return !memcmp(got, want, 20);
 }
 
@@ -793,10 +814,12 @@ char *pack_index(const char *tmp, struct objlist *out)
 			index_fail(tmp, NULL, "an entry has an unknown type");
 		}
 		z.len = 0;
+		if (size / DEFLATE_MAX_RATIO > (uint64_t)(end - q))
+			index_fail(tmp, NULL, "an entry states a size its bytes cannot hold");
 		if (zlib_inflate_prefix(&z, q, (size_t)(end - q), (size_t)size, &used) || z.len != size)
 			index_fail(tmp, NULL, "an entry does not inflate to its stated size");
 		v[i].end = (uint64_t)(q - p.data) + used;
-		v[i].crc = crc32_update(0, p.data + off, (size_t)(v[i].end - off));
+		v[i].crc = mk_zlib_crc32(0, p.data + off, (size_t)(v[i].end - off));
 		if (t <= OBJ_TAG) {
 			v[i].type = t;
 			object_hash(t, z.p, z.len, v[i].id);
@@ -892,6 +915,7 @@ char *pack_index(const char *tmp, struct objlist *out)
 		buf_adds(&name, ".pack");
 		index_fail((char *)name.p, tidx, "the idx could not be renamed");
 	}
+	disk_changed((char *)name.p);	/* flushed before a ref names what the pack brings */
 	/* listed for this repository first, as every later read finds the pack through it */
 	{
 		buf pk = { 0 }, in = { 0 };

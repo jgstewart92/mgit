@@ -364,6 +364,8 @@ int cmd_commit(int argc, char **argv)
 	buf_add(&body, msg.p, msg.len);
 	object_write(OBJ_COMMIT, body.p, body.len, id);
 	ref_update(head ? head : "HEAD", id, have_parent ? parent : NULL);
+	/* the index before the reflog lines: its flush also puts the new objects' names on disk, as those lines need */
+	index_write(index_files);
 	sublen = strcspn((char *)msg.p, "\n");
 	{
 		/* git's reflog lines: the committer, then "commit: <subject>" */
@@ -376,7 +378,6 @@ int cmd_commit(int argc, char **argv)
 		reflog_append("HEAD", have_parent ? parent : NULL, id, ci, strcspn(ci, "\n"), (char *)rmsg.p);
 		buf_free(&rmsg);
 	}
-	index_write(index_files);
 	if (quiet)
 		return 0;
 

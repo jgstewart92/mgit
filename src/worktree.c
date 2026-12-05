@@ -520,6 +520,19 @@ void worktree_switch(const struct files *from, struct files *to, const struct re
 	int *state = xmalloc((n ? n : 1) * sizeof *state);
 	buf bad = { 0 };
 
+	/*
+	 * A crafted tree may name one path as both a file and a folder (git fsck: duplicateEntries). Refused before
+	 * anything is written: the file may be a symlink that the folder's files would otherwise be written through.
+	 */
+	for (i = 0; i < to->n; i++) {
+		bad.len = 0;
+		buf_adds(&bad, to->v[i].path);
+		buf_addc(&bad, '/');
+		if (files_have_prefix(to, (char *)bad.p))
+			die("the tree names %s as both a file and a folder; nothing changed", to->v[i].path);
+	}
+	bad.len = 0;
+
 	for (k = 0; k < n; k++) {
 		const struct file *f = ch[k].a, *t = ch[k].b;
 		const char *path = f ? f->path : t->path;

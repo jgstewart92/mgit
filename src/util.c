@@ -1,5 +1,6 @@
-#define _DEFAULT_SOURCE
+#define _GNU_SOURCE	/* syncfs */
 #include "mgit.h"
+#include "mk_text.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -7,45 +8,77 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
-/* Whether c is shown as ^X, as git shows a control character a far side sends (newline, CR and tab are not). */
-static int shown_masked(unsigned char c)
+/*
+ * Text from elsewhere (a far side, an object, a ref name) on its way to a terminal: how many bytes at s[i] (i < n) form
+ * one unit, and in out what is shown for them, NUL-terminated. A C0 control other than newline, CR and tab, and DEL,
+ * is shown as ^X, as git shows them. A C1 control (U+0080-U+009F) and a byte that does not begin valid UTF-8 (RFC 3629)
+ * are shown as \xHH for each of their bytes, since some terminals act on C1 bytes as CSI, OSC and the like. Anything
+ * else, valid UTF-8 included, is shown as it is.
+ */
+static size_t masked_unit(const unsigned char *s, size_t n, size_t i, char out[17])
 {
-	return (c < 0x20 && c != '\n' && c != '\r' && c != '\t') || c == 0x7f;
+	uint32_t c;
+	size_t k, j;
+
+	if (s[i] < 0x80) {
+		if ((s[i] < 0x20 && s[i] != '\n' && s[i] != '\r' && s[i] != '\t') || s[i] == 0x7f) {
+			out[0] = '^';
+			out[1] = (char)(s[i] ^ 0x40);
+			out[2] = 0;
+		} else {
+			out[0] = (char)s[i];
+			out[1] = 0;
+		}
+		return 1;
+	}
+	k = mk_utf8_get(s, n, i, &c);
+	if (k && c > 0x9f) {
+		memcpy(out, s + i, k);
+		out[k] = 0;
+		return k;
+	}
+	if (!k)
+		k = 1;
+	for (j = 0; j < k; j++)
+		snprintf(out + 4 * j, 5, "\\x%02x", s[i + j]);
+	return k;
 }
 
-/* One byte to stderr, a control character as ^X. */
-void remote_putc(unsigned char c)
+/* p[0, n) to stderr, masked as masked_unit says. A UTF-8 character split between two calls is shown as \xHH bytes. */
+void remote_write(const void *p, size_t n)
 {
-	if (shown_masked(c)) {
-		fputc('^', stderr);
-		fputc(c ^ 0x40, stderr);
-	} else {
-		fputc(c, stderr);
+	const unsigned char *s = p;
+	char u[17];
+	size_t i = 0;
+
+	while (i < n) {
+		i += masked_unit(s, n, i, u);
+		fputs(u, stderr);
 	}
 }
 
-/* s appended to b, each control character as ^X: for text from elsewhere printed on stdout. */
+/* s appended to b, masked as masked_unit says: for text from elsewhere printed on stdout. */
 void buf_add_masked(buf *b, const char *s)
 {
+	size_t n = strlen(s), i = 0;
+	char u[17];
+
 	buf_adds(b, "");
-	for (; *s; s++) {
-		if (shown_masked((unsigned char)*s)) {
-			buf_addc(b, '^');
-			buf_addc(b, *s ^ 0x40);
-		} else {
-			buf_addc(b, *s);
-		}
+	while (i < n) {
+		i += masked_unit((const unsigned char *)s, n, i, u);
+		buf_adds(b, u);
 	}
 }
 
-/* A message on stderr after pre; what it quotes from a far side may hold any byte, so control characters are shown. */
+/* A message on stderr after pre; what it quotes from a far side may hold any byte, so it is masked. */
 static void say(const char *pre, const char *fmt, va_list ap)
 {
 	va_list aq;
 	char *s;
-	int n, i;
+	int n;
 
 	fflush(stdout);
 	fputs(pre, stderr);
@@ -54,8 +87,7 @@ static void say(const char *pre, const char *fmt, va_list ap)
 	va_end(aq);
 	if (n >= 0 && (s = malloc((size_t)n + 1))) {
 		vsnprintf(s, (size_t)n + 1, fmt, ap);
-		for (i = 0; i < n; i++)
-			remote_putc((unsigned char)s[i]);
+		remote_write(s, (size_t)n);
 		free(s);
 	} else {
 		vfprintf(stderr, fmt, ap);
@@ -227,6 +259,50 @@ void buf_free(buf *b)
 	b->len = b->cap = 0;
 }
 
+/* mk_zlib.h's output on a buf: grown through xrealloc, which dies when memory runs out and never refuses. */
+static void *zlib_grow(void *ctx, void *p, size_t size)
+{
+	(void)ctx;
+	return xrealloc(p, size);
+}
+
+int zlib_inflate_prefix(buf *out, const unsigned char *in, size_t n, size_t max, size_t *used)
+{
+	mk_zlib_out o = { out->p, out->len, out->cap, zlib_grow, NULL };
+	int r = mk_zlib_inflate(&o, in, n, max, used);
+
+	out->p = o.p;
+	out->len = o.len;
+	out->cap = o.cap;
+	return r ? -1 : 0;
+}
+
+int zlib_inflate(buf *out, const unsigned char *in, size_t n)
+{
+	mk_zlib_out o = { out->p, out->len, out->cap, zlib_grow, NULL };
+	int r = mk_zlib_inflate(&o, in, n, SIZE_MAX, NULL);
+
+	out->p = o.p;
+	out->len = o.len;
+	out->cap = o.cap;
+	return r ? -1 : 0;
+}
+
+/* in[0..n) appended to out as a zlib stream. mgit runs one thread, so one work space (about 350 KiB) serves every call. */
+void zlib_compress(buf *out, const unsigned char *in, size_t n)
+{
+	static mk_zlib_work work;
+	mk_zlib_out o = { out->p, out->len, out->cap, zlib_grow, NULL };
+
+	if (mk_zlib_compress(&o, in, n, &work))
+		die("out of memory");
+	out->p = o.p;
+	out->len = o.len;
+	out->cap = o.cap;
+	buf_grow(out, 0);
+	out->p[out->len] = 0;
+}
+
 int read_fd(int fd, buf *out)
 {
 	for (;;) {
@@ -303,6 +379,82 @@ void write_all(int fd, const void *d, size_t n, const char *what)
 {
 	if (write_full(fd, d, n))
 		die("cannot write %s: %s", what, strerror(errno));
+}
+
+/*
+ * Each file system written since its last flush, with a folder on it held open: syncfs needs a file there, and one
+ * open from the first write on also reports a write-back error that came in between.
+ */
+static struct disk {
+	dev_t dev;
+	int fd, changed;
+	char *where;
+} *disks;
+static size_t ndisks;
+static int placed;	/* objects the last flush put in place: their names are not on disk yet */
+
+void disk_changed(const char *path)
+{
+	char *d = xstrdup(path), *s;
+	struct stat st;
+	size_t i;
+
+	/* path's folder, or the nearest one above it still there (a removed folder's parent is on its file system) */
+	for (;;) {
+		s = strrchr(d, '/');
+		if (!s) {
+			free(d);
+			d = xstrdup(".");
+		} else if (s == d) {
+			s[1] = 0;
+		} else {
+			*s = 0;
+		}
+		if (!stat(d, &st))
+			break;
+		if (errno != ENOENT || !strcmp(d, ".") || !strcmp(d, "/"))
+			die("cannot find the file system of %s: %s", path, strerror(errno));
+	}
+	for (i = 0; i < ndisks && disks[i].dev != st.st_dev; i++)
+		;
+	if (i == ndisks) {
+		int fd = open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+
+		if (fd < 0)
+			die("cannot open %s: %s", d, strerror(errno));
+		disks = xrealloc(disks, (ndisks + 1) * sizeof *disks);
+		disks[ndisks++] = (struct disk){ st.st_dev, fd, 0, d };
+		d = NULL;
+	}
+	disks[i].changed = 1;
+	free(d);
+}
+
+void disk_sync(void)
+{
+	size_t i;
+
+	for (i = 0; i < ndisks; i++) {
+		if (!disks[i].changed)
+			continue;
+		if (syncfs(disks[i].fd))
+			die("cannot flush the file system holding %s: %s", disks[i].where, strerror(errno));
+		disks[i].changed = 0;
+	}
+	placed = objects_place() != 0;
+}
+
+void objects_on_disk(void)
+{
+	while (objects_held() || placed)
+		disk_sync();
+}
+
+void disk_done(void)
+{
+	do
+		disk_sync();
+	while (placed);
 }
 
 static const char hexdigits[] = "0123456789abcdef";

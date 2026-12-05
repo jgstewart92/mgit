@@ -14,42 +14,6 @@
  * the layouts git's gitformat-pack describes.
  */
 
-/*
- * zlib's CRC-32, eight bytes a step through eight tables ("slicing by 8": Kounavis and Berry, 2005, "A Systematic
- * Approach to Building High Performance Software-Based CRC Generators"), the bytes taken little-endian.
- */
-uint32_t crc32_update(uint32_t crc, const void *d, size_t n)
-{
-	static uint32_t t[8][256];
-	const unsigned char *p = d;
-
-	if (!t[0][1]) {
-		uint32_t i, k, c;
-
-		for (i = 0; i < 256; i++) {
-			for (c = i, k = 0; k < 8; k++)
-				c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
-			t[0][i] = c;
-		}
-		for (i = 0; i < 256; i++)
-			for (k = 1; k < 8; k++)
-				t[k][i] = t[0][t[k - 1][i] & 0xff] ^ (t[k - 1][i] >> 8);
-	}
-	crc = ~crc;
-	while (n >= 8) {
-		uint32_t lo = crc ^ ((uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24);
-		uint32_t hi = (uint32_t)p[4] | (uint32_t)p[5] << 8 | (uint32_t)p[6] << 16 | (uint32_t)p[7] << 24;
-
-		crc = t[7][lo & 0xff] ^ t[6][(lo >> 8) & 0xff] ^ t[5][(lo >> 16) & 0xff] ^ t[4][lo >> 24] ^
-		      t[3][hi & 0xff] ^ t[2][(hi >> 8) & 0xff] ^ t[1][(hi >> 16) & 0xff] ^ t[0][hi >> 24];
-		p += 8;
-		n -= 8;
-	}
-	while (n--)
-		crc = t[0][(crc ^ *p++) & 0xff] ^ (crc >> 8);
-	return ~crc;
-}
-
 static void put32(buf *b, uint32_t v)
 {
 	unsigned char c[4] = { (unsigned char)(v >> 24), (unsigned char)(v >> 16), (unsigned char)(v >> 8), (unsigned char)v };
@@ -61,13 +25,13 @@ struct sink {
 	int fd;
 	const char *what;
 	buf b;
-	sha1_ctx sha;
+	mk_sha1_ctx sha;
 	uint64_t off;
 };
 
 static void sink_add(struct sink *s, const void *d, size_t n)
 {
-	sha1_update(&s->sha, d, n);
+	mk_sha1_update(&s->sha, d, n);
 	buf_add(&s->b, d, n);
 	s->off += n;
 	if (s->b.len >= 1 << 20) {
@@ -83,13 +47,13 @@ static void sink_add(struct sink *s, const void *d, size_t n)
  */
 void pack_send(int fd, const char *what, const struct objlist *objs, uint64_t *offs, uint32_t *crcs, unsigned char sum[20])
 {
-	struct sink s = { fd, what, { 0 }, { { 0 }, 0, { 0 } }, 0 };
+	struct sink s = { fd, what, { 0 }, { { 0 }, 0, { 0 }, 0 }, 0 };
 	buf hdr = { 0 }, data = { 0 }, z = { 0 };
 	size_t i;
 
 	if (objs->n > UINT32_MAX)
 		die("too many objects for one pack");
-	sha1_init(&s.sha);
+	mk_sha1_init(&s.sha);
 	buf_adds(&hdr, "PACK");
 	put32(&hdr, 2);
 	put32(&hdr, (uint32_t)objs->n);
@@ -115,12 +79,12 @@ void pack_send(int fd, const char *what, const struct objlist *objs, uint64_t *o
 		if (offs)
 			offs[i] = s.off;
 		if (crcs)
-			crcs[i] = crc32_update(crc32_update(0, h, k), z.p, z.len);
+			crcs[i] = mk_zlib_crc32(mk_zlib_crc32(0, h, k), z.p, z.len);
 		sink_add(&s, h, k);
 		sink_add(&s, z.p, z.len);
 		buf_free(&data);
 	}
-	sha1_final(&s.sha, sum);
+	mk_sha1_final(&s.sha, sum);
 	buf_add(&s.b, sum, 20);
 	write_all(fd, s.b.p, s.b.len, what);
 	buf_free(&s.b);
@@ -141,7 +105,7 @@ void idx_build(buf *out, const struct objlist *objs, const uint64_t *offs, const
 	size_t *ord = xmalloc(objs->n * sizeof *ord), i, nlarge = 0;
 	uint32_t fan[256] = { 0 };
 	unsigned char check[20];
-	sha1_ctx c;
+	mk_sha1_ctx c;
 
 	for (i = 0; i < objs->n; i++)
 		ord[i] = i;
@@ -167,9 +131,9 @@ void idx_build(buf *out, const struct objlist *objs, const uint64_t *offs, const
 			put32(out, (uint32_t)offs[ord[i]]);
 		}
 	buf_add(out, sum, 20);
-	sha1_init(&c);
-	sha1_update(&c, out->p, out->len);
-	sha1_final(&c, check);
+	mk_sha1_init(&c);
+	mk_sha1_update(&c, out->p, out->len);
+	mk_sha1_final(&c, check);
 	buf_add(out, check, 20);
 	free(ord);
 }
@@ -244,7 +208,9 @@ int cmd_gc(int argc, char **argv)
 		return 0;
 	}
 	dir = path_join(git_dir, "objects/pack");
-	if (mkdir(dir, 0777) && errno != EEXIST)
+	if (!mkdir(dir, 0777))
+		disk_changed(dir);
+	else if (errno != EEXIST)
 		die("cannot create %s: %s", dir, strerror(errno));
 	offs = xmalloc(todo.n * sizeof *offs);
 	crcs = xmalloc(todo.n * sizeof *crcs);
@@ -278,6 +244,8 @@ int cmd_gc(int argc, char **argv)
 		unlink((char *)name.p);
 		die("the new pack did not read back right; it is removed and every loose object is kept");
 	}
+	disk_changed((char *)name.p);
+	disk_sync();	/* the new pack and its idx are on disk before any loose copy goes */
 	for (i = 0; i < todo.n; i++) {
 		buf p = { 0 };
 
@@ -285,12 +253,15 @@ int cmd_gc(int argc, char **argv)
 		buf_printf(&p, "%s/objects/%.2s/%s", git_dir, hex, hex + 2);
 		if (unlink((char *)p.p) && errno != ENOENT)
 			die("cannot remove %s: %s", (char *)p.p, strerror(errno));
+		disk_changed((char *)p.p);
 		removed++;
 		p.len -= 39;
 		p.p[p.len] = 0;
-		rmdir((char *)p.p); /* only once empty, as git prune-packed does */
+		if (!rmdir((char *)p.p)) /* only once empty, as git prune-packed does */
+			disk_changed((char *)p.p);
 		buf_free(&p);
 	}
+	disk_sync();
 	if (!quiet) {
 		id_to_hex(sum, hex);
 		printf("packed %zu objects into objects/pack/pack-%s.pack; removed %zu loose copies\n", todo.n, hex, removed);

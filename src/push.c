@@ -84,16 +84,21 @@ static const char *short_name(const char *ref)
 	return !strncmp(ref, "refs/heads/", 11) ? ref + 11 : !strncmp(ref, "refs/tags/", 10) ? ref + 10 : ref;
 }
 
-/* why may come from the far side (a report-status "ng" reason): its control characters are shown, not sent */
+/* why may come from the far side (a report-status "ng" reason) and a ref name may hold any byte but a C0 control:
+   both are masked */
 static void show(const struct update *u, const char *flag, const char *what, const char *why)
 {
-	buf w = { 0 };
+	buf w = { 0 }, s = { 0 }, d = { 0 };
 
 	if (why)
 		buf_add_masked(&w, why);
-	printf(" %s %-17s %s -> %s%s%s%s\n", flag, what, short_name(u->src), short_name(u->dst), why ? " (" : "",
+	buf_add_masked(&s, short_name(u->src));
+	buf_add_masked(&d, short_name(u->dst));
+	printf(" %s %-17s %s -> %s%s%s%s\n", flag, what, (char *)s.p, (char *)d.p, why ? " (" : "",
 	       why ? (char *)w.p : "", why ? ")" : "");
 	buf_free(&w);
+	buf_free(&s);
+	buf_free(&d);
 }
 
 static void show_sent(const struct update *u, int tag)
@@ -112,19 +117,24 @@ static void show_sent(const struct update *u, int tag)
 
 static const char push_usage[] = "usage: mgit push [--dry-run] [<remote> [<refspec>...]]";
 
-/* What a side-band packet on band 2 says, as git shows it: each line (ended by LF or CR) after "remote: ". */
+/* What a side-band packet on band 2 says, as git shows it: each line (ended by LF or CR) after "remote: ", masked. */
 static void remote_says(const unsigned char *p, size_t n, int *at_start)
 {
-	size_t i;
+	size_t i = 0, j;
 
-	for (i = 0; i < n; i++) {
+	while (i < n) {
 		if (*at_start) {
 			fputs("remote: ", stderr);
 			*at_start = 0;
 		}
-		remote_putc(p[i]);
-		if (p[i] == '\n' || p[i] == '\r')
+		for (j = i; j < n && p[j] != '\n' && p[j] != '\r'; j++)
+			;
+		if (j < n) {
+			j++;
 			*at_start = 1;
+		}
+		remote_write(p + i, j - i);
+		i = j;
 	}
 }
 

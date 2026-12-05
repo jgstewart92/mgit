@@ -6,9 +6,15 @@
 # one FAIL line per failed check, then "pass N  fail M"; exits 1 if any check failed.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
+# mathkit's headers mgit builds with (mk_zlib.h, mk_sha.h): MATHKIT if set, else the include folder of a mathkit clone
+# beside this folder, else a folder beside it holding the headers themselves
+if [ -n "${MATHKIT:-}" ]; then mk=$MATHKIT
+elif [ -f "$here/../mathkit/include/mk_zlib.h" ]; then mk=$here/../mathkit/include
+else mk=$here/../mathkit
+fi
 GIT=/usr/bin/git
 if [ -z "${MGIT:-}" ]; then
-	cc -std=c23 -O2 -ffp-contract=off -Wall -Wextra -o "$here/mgit" "$here"/src/*.c || exit 1
+	cc -std=c23 -O2 -ffp-contract=off -I"$mk" -Wall -Wextra -o "$here/mgit" "$here"/src/*.c || exit 1
 	MGIT=$here/mgit
 fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/mgit-test.XXXXXX") || exit 1
@@ -1868,7 +1874,7 @@ out=$(in_mg "$v1/d" push origin main 2>&1)
 same "push: a refusing hook: its remote: line, [remote rejected], exit 1, the branch unchanged" "1 1 1 $before" "$? $(printf '%s\n' "$out" | grep -cx 'remote: no pushes today') $(printf '%s\n' "$out" | grep -c '\[remote rejected\] main -> main (pre-receive hook declined)') $($GIT -C "$v1/d.git" rev-parse main)"
 rm -f "$v1/d.git/hooks/pre-receive" "$v1/d.git/hooks/post-receive"
 # the portable SHA-1 rounds (machines without the x86 SHA instructions) give git's ids too
-if [ -n "${MGIT_PORTABLE:-}" ] || cc -std=c23 -O2 -ffp-contract=off -DMGIT_SHA1_PORTABLE -o "$tmp/mgit-portable" "$here"/src/*.c 2>/dev/null; then
+if [ -n "${MGIT_PORTABLE:-}" ] || cc -std=c23 -O2 -ffp-contract=off -I"$mk" -DMK_SHA_PORTABLE -o "$tmp/mgit-portable" "$here"/src/*.c 2>/dev/null; then
 	pm=${MGIT_PORTABLE:-$tmp/mgit-portable}
 	for x in empty hello binary random70k seq; do
 		same "portable SHA-1: hash-object $x" "$($GIT hash-object "$f/$x")" "$("$pm" hash-object "$f/$x")"
@@ -2193,8 +2199,8 @@ set --
 for s in "$here"/src/*.c; do
 	case $s in */pack.c | */main.c) ;; *) set -- "$@" "$s" ;; esac
 done
-if cc -std=c23 -O2 -ffp-contract=off -c -Dmain=mgit_main -o "$tmp/f1-main.o" "$here/src/main.c" 2>/dev/null &&
-	cc -std=c23 -O2 -ffp-contract=off -I"$here/src" -o "$tmp/f1" "$tmp/f1.c" "$tmp/f1-main.o" "$@" 2>/dev/null; then
+if cc -std=c23 -O2 -ffp-contract=off -I"$mk" -c -Dmain=mgit_main -o "$tmp/f1-main.o" "$here/src/main.c" 2>/dev/null &&
+	cc -std=c23 -O2 -ffp-contract=off -I"$mk" -I"$here/src" -o "$tmp/f1" "$tmp/f1.c" "$tmp/f1-main.o" "$@" 2>/dev/null; then
 	out=$("$tmp/f1")
 	same "apply_delta: a result of 0 bytes leaves its buffer NUL-terminated" "0 0 0" "$out $?"
 else
@@ -2202,15 +2208,17 @@ else
 fi
 
 # 37. chains and trees with no end: a delta cycle through REF_DELTA ids, chains at and past the limits, trees nested
-# past git's own depth limit. The packs are written by a small driver linked with this tree's sha1, deflate and crc.
+# past git's own depth limit. The packs are written by a small driver linked with mgit's SHA-1, deflate and CRC-32.
 cat > "$tmp/r1.c" <<'EOF'
 #include "mgit.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 struct ent { unsigned char id[20]; uint64_t off; uint32_t crc; };
 struct pk { buf b; struct ent *e; size_t n; };
+static uint64_t claim;	/* when not 0, the size the next put states in its entry header instead of the real one */
 
 static void be32(unsigned char *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 255; p[2] = (v >> 8) & 255; p[3] = v & 255; }
 static void pk_start(struct pk *p, size_t count)
@@ -2228,7 +2236,9 @@ static void pk_start(struct pk *p, size_t count)
 static uint64_t put(struct pk *p, const unsigned char id[20], int type, uint64_t back, const unsigned char base[20], const void *body, size_t len)
 {
 	uint64_t off = p->b.len;
-	size_t s = len;
+	uint64_t s = claim ? claim : len;
+
+	claim = 0;
 	buf z = { 0 };
 
 	buf_addc(&p->b, (int)(type << 4 | (s & 15) | (s > 15 ? 0x80 : 0)));
@@ -2250,17 +2260,17 @@ static uint64_t put(struct pk *p, const unsigned char id[20], int type, uint64_t
 	buf_free(&z);
 	memcpy(p->e[p->n].id, id, 20);
 	p->e[p->n].off = off;
-	p->e[p->n++].crc = crc32_update(0, p->b.p + off, (size_t)(p->b.len - off));
+	p->e[p->n++].crc = mk_zlib_crc32(0, p->b.p + off, (size_t)(p->b.len - off));
 	return off;
 }
 static int by_id(const void *a, const void *b) { return memcmp(((const struct ent *)a)->id, ((const struct ent *)b)->id, 20); }
 static void sum(const void *d, size_t n, unsigned char out[20])
 {
-	sha1_ctx c;
+	mk_sha1_ctx c;
 
-	sha1_init(&c);
-	sha1_update(&c, d, n);
-	sha1_final(&c, out);
+	mk_sha1_init(&c);
+	mk_sha1_update(&c, d, n);
+	mk_sha1_final(&c, out);
 }
 static void save(const char *dir, const char *name, const void *d, size_t n)
 {
@@ -2439,6 +2449,45 @@ int main(int argc, char **argv)
 		put(&p, cur, 1, 0, NULL, c, cn);
 		pk_end(&p, dir, "deep");
 		show(cur);
+	} else if (!strcmp(kind, "claimblob") || !strcmp(kind, "claimpack")) {
+		/* a blob of 64 MiB of zeros, deflated to about 64 KiB, whose entry header states 4 GiB */
+		size_t zn = (size_t)64 << 20;
+		unsigned char *zero = calloc(zn, 1);
+
+		pk_start(&p, 1);
+		claim = (uint64_t)1 << 32;
+		put(&p, a, 3, 0, NULL, zero, zn);
+		free(zero);
+		pk_end(&p, dir, "claim");
+		if (!strcmp(kind, "claimpack")) {	/* the pack alone, as a fetch receives it */
+			buf path = { 0 };
+
+			buf_printf(&path, "%s/pack-claim.idx", dir);
+			unlink((char *)path.p);
+		}
+		show(a);
+	} else if (!strcmp(kind, "index")) {	/* index the pack at dir as a fetch does, in the repository here */
+		struct objlist out = { 0 };
+
+		repo_find();
+		pack_index(dir, &out);
+	} else if (!strcmp(kind, "claimdelta")) {
+		/* "hello", then an OFS_DELTA on it stating a 4 GiB result that its 300 copies of 5 bytes cannot give */
+		unsigned char dd[700];
+		size_t k = varint(dd, 5);
+		uint64_t at;
+
+		k += varint(dd + k, (size_t)1 << 32);
+		for (i = 0; i < 300; i++) {
+			dd[k++] = 0x90;	/* copy, one size byte, offset 0 */
+			dd[k++] = 5;
+		}
+		pk_start(&p, 2);
+		object_hash(OBJ_BLOB, "hello", 5, b);
+		at = put(&p, b, 3, 0, NULL, "hello", 5);
+		put(&p, a, 6, p.b.len - at, NULL, dd, k);
+		pk_end(&p, dir, "claimd");
+		show(a);
 	} else {				/* a blob and n deltas on it, each on the last */
 		int ofs = !strcmp(kind, "ofschain"), mix = !strcmp(kind, "mixchain"), x = !strcmp(kind, "xchain");
 		char body[64];
@@ -2472,7 +2521,7 @@ int main(int argc, char **argv)
 	return 0;
 }
 EOF
-if cc -std=c23 -O2 -ffp-contract=off -I"$here/src" -o "$tmp/r1" "$tmp/r1.c" "$here/src/pack.c" "$tmp/f1-main.o" "$@" 2>"$tmp/r1.err"; then
+if cc -std=c23 -O2 -ffp-contract=off -I"$mk" -I"$here/src" -o "$tmp/r1" "$tmp/r1.c" "$here/src/pack.c" "$tmp/f1-main.o" "$@" 2>"$tmp/r1.err"; then
 	r1new() { r=$tmp/r1-$1; $GIT init -q -b main "$r"; }	# a fresh repository named $1, in $r
 	said() { printf '%s %s' "$1" "$(printf '%s\n' "$2" | grep -c "$3")"; }	# status, and how many lines say what is wanted
 	# a cycle is refused where it was found, whichever way it runs
@@ -2844,7 +2893,7 @@ set --
 for s in "$here"/src/*.c; do
 	case $s in */main.c) ;; *) set -- "$@" "$s" ;; esac
 done
-if cc -std=c23 -O2 -ffp-contract=off -I"$here/src" -o "$tmp/z5" "$tmp/z5.c" "$tmp/f1-main.o" "$@" 2>/dev/null; then
+if cc -std=c23 -O2 -ffp-contract=off -I"$mk" -I"$here/src" -o "$tmp/z5" "$tmp/z5.c" "$tmp/f1-main.o" "$@" 2>/dev/null; then
 	same "inflate: a back-reference past the stream's own start is refused (zlib: invalid distance too far back)" "-1 3" "$("$tmp/z5")"
 else
 	bad "the inflate driver did not compile"
@@ -2895,7 +2944,7 @@ int main(void)
 	return 0;
 }
 EOF
-if cc -std=c23 -O2 -ffp-contract=off -I"$here/src" -o "$r6/cf" "$r6/cf.c" "$tmp/f1-main.o" "$@" 2>/dev/null; then
+if cc -std=c23 -O2 -ffp-contract=off -I"$mk" -I"$here/src" -o "$r6/cf" "$r6/cf.c" "$tmp/f1-main.o" "$@" 2>/dev/null; then
 	out=$("$r6/cf" 2>&1)
 	same "child_finish: a wait that fails is said as such, with no wait status read" "128 1" \
 		"$? $(printf '%s\n' "$out" | grep -c '^mgit: cannot wait for ssh: No child processes$')"
@@ -3071,7 +3120,7 @@ int main(int argc, char **argv)
 	return r;
 }
 EOF
-if cc -std=c23 -O2 -ffp-contract=off -I"$here/src" -o "$r6/wrap" "$r6/wrap.c" "$tmp/f1-main.o" "$@" 2>/dev/null; then
+if cc -std=c23 -O2 -ffp-contract=off -I"$mk" -I"$here/src" -o "$r6/wrap" "$r6/wrap.c" "$tmp/f1-main.o" "$@" 2>/dev/null; then
 	st=
 	for at in KILL_FSYNC=tmp_idx_ KILL_RENAME=tmp_pack_ KILL_RENAME=tmp_idx_; do
 		rm -rf "$r6/fk" && cp -a "$r6/fc0" "$r6/fk"
@@ -3171,13 +3220,128 @@ int main(int argc, char **argv)
 	return 0;
 }
 EOF
-if cc -std=c23 -O2 -ffp-contract=off -I"$here/src" -o "$r6/slot" "$r6/slot.c" "$tmp/f1-main.o" "$@" 2>/dev/null; then
+if cc -std=c23 -O2 -ffp-contract=off -I"$mk" -I"$here/src" -o "$r6/slot" "$r6/slot.c" "$tmp/f1-main.o" "$@" 2>/dev/null; then
 	mkdir -p "$r6/slots"
 	same "a signal while a removal slot changes never removes a name made of the old one and the new (1000 kills)" 0 \
 		"$("$r6/slot" "$r6/slots" 1000)"
 else
 	bad "the removal slot driver did not compile"
 fi
+# 41. hostile trees at checkout, each case checked out at least twice in a row: a symlink to a folder outside and then a
+# file under its name, a chain of relative symlinks that leads out, a folder that turns into a symlink and back, one
+# tree naming a symlink and a file under it, a symlinked .gitmodules, entries named ".." and "../z", names with
+# backslashes. Nothing may be written outside the work tree; where git checks a tree out too, mgit leaves its files.
+r7=$tmp/s41
+mkdir -p "$r7/out" "$r7/up"
+# hrepo DIR: a new repository that the other h* helpers write to; htree reads "MODE NAME ID" lines in git's tree order
+hrepo() { h=$1; $GIT init -q -b main "$h"; x=$(hblob 'x
+'); ta=$(printf '100644 x %s\n' "$x" | htree); }
+hblob() { printf '%s' "$1" | in_git "$h" hash-object -w --stdin; }
+htree() { while read -r m n i; do printf '%s %s\000' "$m" "$n"; hexb "$i"; done | in_git "$h" hash-object -t tree -w --literally --stdin; }
+hbranch() { in_git "$h" update-ref "refs/heads/$1" "$(in_git "$h" commit-tree -m "$1" "$2")"; }
+# what landed outside the work trees (in out/, or in up/ beside up/w and up/w2), and each checkout's exit status in turn
+outside() { o=$({ ls -A "$r7/out"; ls -A "$r7/up" | grep -vx -e w -e w2; } | tr '\n' ' '); printf '%s' "${o:-none}"; }
+cks() { for b in "$@"; do in_mg "$h" checkout "$b" > /dev/null 2>&1; printf '%s ' $?; done; }
+# git's checkout of the same branch, in a copy without a work tree: its exit status and the names it leaves
+gitco() { rm -rf "$h-git"; $GIT clone -q --no-checkout "$h" "$h-git" 2> /dev/null; in_git "$h-git" checkout -q "$1" > /dev/null 2>&1; printf '%s' $?; }
+names() { ls -A "$1" | grep -vx '\.git' | LC_ALL=C sort | tr '\n' ' '; }
+hrepo "$r7/a"
+hbranch link "$(printf '120000 a %s\n' "$(hblob "$r7/out")" | htree)"
+hbranch dir "$(printf '40000 a %s\n' "$ta" | htree)"
+st=$(cks link dir)
+k1=$([ -f "$h/a/x" ] && [ ! -L "$h/a" ] && echo folder)
+same "checkout: a symlink a to a folder outside, then a/x: x lands in a folder a here, then a is the symlink again" \
+	"0 0 0 folder link none" "$st$(cks link)$k1 $([ -L "$h/a" ] && echo link) $(outside)"
+hrepo "$r7/up/w"
+s=$(hblob .) e=$(hblob s/..)
+hbranch s1 "$(printf '120000 s %s\n' "$s" | htree)"
+hbranch s2 "$(printf '120000 e %s\n120000 s %s\n' "$e" "$s" | htree)"
+hbranch s3 "$(printf '40000 e %s\n120000 s %s\n' "$ta" "$s" | htree)"
+same "checkout: s -> ., then e -> s/.., then e/x, then e -> s/.. again: x stays in the work tree, e ends a symlink" \
+	"0 0 0 0 link none" "$(cks s1 s2 s3 s2)$([ -L "$h/e" ] && echo link) $(outside)"
+hbranch dup "$(printf '120000 e %s\n40000 e %s\n120000 s %s\n' "$e" "$ta" "$s" | htree)"
+same "checkout: one tree naming a symlink e and a file e/x is refused, twice, changing nothing" \
+	"128 128 refs/heads/s2 link none" "$(cks dup dup)$(in_git "$h" symbolic-ref HEAD) $([ -L "$h/e" ] && echo link) $(outside)"
+hrepo "$r7/b"
+hbranch dup "$(printf '120000 a %s\n40000 a %s\n' "$(hblob "$r7/out")" "$ta" | htree)"
+same "checkout into an empty work tree: a tree naming a symlink a to a folder outside and a file a/x is refused, writing nothing" \
+	"128 128 none" "$(cks dup dup)$(names "$h")$(outside)"
+hrepo "$r7/c"
+hbranch d1 "$(printf '40000 d %s\n' "$ta" | htree)"
+hbranch d2 "$(printf '120000 d %s\n' "$(hblob "$r7/out")" | htree)"
+same "checkout: a folder d, then d as a symlink to a folder outside, then the folder again: d/x lands here" \
+	"0 0 0 folder none" "$(cks d1 d2 d1)$([ -f "$h/d/x" ] && [ ! -L "$h/d" ] && echo folder) $(outside)"
+hrepo "$r7/g"
+hbranch gm "$(printf '120000 .gitmodules %s\n100644 f %s\n' "$(hblob x)" "$x" | htree)"
+gs=$(gitco gm)
+same "checkout: a symlinked .gitmodules is refused, twice, as git refuses it, writing nothing" "128 128 git-refuses none" \
+	"$(cks gm gm)$([ "$gs" != 0 ] && echo git-refuses) $(names "$h")$(outside)"
+hrepo "$r7/up/w2"
+hbranch dotdot "$(printf '100644 .. %s\n' "$x" | htree)"
+hbranch slash "$(printf '100644 ../z %s\n' "$x" | htree)"
+same "checkout: entries named .. and ../z are refused, each twice, writing nothing" "128 128 128 128 none" \
+	"$(cks dotdot dotdot slash slash)$(names "$h")$(outside)"
+hrepo "$r7/f"
+hbranch bs "$(printf '100644 ..\\x %s\n100644 a\\..\\..\\y %s\n100644 a\\b %s\n' "$x" "$x" "$x" | htree)"
+gs=$(gitco bs)
+same "checkout: names with backslashes are files of those names here, as git leaves them, nothing outside" \
+	"0 0 $gs $(names "$h-git")none" "$(cks bs bs)$gs $(names "$h")$(outside)"
+hbranch bg "$(printf '100644 x\\.git %s\n' "$x" | htree)"
+gs=$(gitco bg)
+same "checkout: an entry named x\\.git (NTFS reads x/.git) is refused, twice, as git refuses it" "128 128 git-refuses" \
+	"$(cks bg bg)$([ "$gs" != 0 ] && echo git-refuses)"
+
+# 42. sizes claimed from elsewhere, each refused before memory is taken for it, under a 64 MiB address-space limit: a
+# pack entry of about 64 KiB whose header states 4 GiB, read and indexed as a fetch indexes it, and a delta stating a
+# 4 GiB result that its instructions cannot give
+if [ -x "$tmp/r1" ]; then
+	r1new claimblob
+	id=$("$tmp/r1" claimblob "$r/.git/objects/pack")
+	out=$(cd "$r" && ulimit -v 65536 && timeout 10 "$MGIT" cat-file -p "$id" 2>&1)
+	same "a pack entry of 64 KiB stating 4 GiB is refused as corrupt, in 64 MiB of address space" "128 1" "$(said $? "$out" 'corrupt object')"
+	r1new claimpack
+	"$tmp/r1" claimpack "$r/.git/objects/pack" > /dev/null && mv "$r/.git/objects/pack/pack-claim.pack" "$r/.git/objects/pack/tmp_pack_claim"
+	out=$(cd "$r" && ulimit -v 65536 && timeout 10 "$tmp/r1" index "$r/.git/objects/pack/tmp_pack_claim" 2>&1)
+	same "indexing a received pack: an entry of 64 KiB stating 4 GiB is refused before it is inflated, the pack removed" \
+		"128 1 absent" "$(said $? "$out" 'states a size its bytes cannot hold') $(ls "$r/.git/objects/pack" | grep -c . | sed 's/^0$/absent/')"
+	r1new claimdelta
+	id=$("$tmp/r1" claimdelta "$r/.git/objects/pack")
+	out=$(cd "$r" && ulimit -v 65536 && timeout 10 "$MGIT" cat-file -p "$id" 2>&1)
+	same "a delta stating a 4 GiB result that its 300 copies of 5 bytes cannot give is refused as corrupt, in 64 MiB" \
+		"128 1" "$(said $? "$out" 'corrupt object')"
+else
+	bad "section 42 needs the delta-chain driver"
+fi
+
+# 43. C1 controls from elsewhere (U+0080-U+009F, which some terminals act on as CSI, OSC and the like) and bytes that
+# are not UTF-8, shown as \xHH: in a push's ng reason and the far side's band-2 text, a fetched branch's name, a clone's
+# notice and check's FAIL line. Valid UTF-8 is shown as it is.
+r8=$tmp/s43
+mkdir -p "$r8"
+csi=$(printf '\302\233') osc=$(printf '\302\235') bare=$(printf '\233') eacute=$(printf '\303\251')
+blen() { printf %s "$1" | wc -c; }
+mg init "$r8/pw" > /dev/null && printf 'x\n' > "$r8/pw/x" && in_mg "$r8/pw" commit -q -m Start
+l1="0000000000000000000000000000000000000000 capabilities^{}" caps='report-status side-band-64k agent=git/test'
+ng="ng refs/heads/main ${csi}2Jno${bare}x$eacute
+"
+rep=$(printf '000eunpack ok\n'; printf '%04x%s' $(($(blen "$ng") + 4)) "$ng"; printf 0000)
+say2="hi ${osc}0;t$(printf '\007') ${bare} $eacute
+"
+{ printf '%04x%s\000%s\n0000' $((${#l1} + ${#caps} + 6)) "$l1" "$caps"
+  printf '%04x\002%s' $(($(blen "$say2") + 5)) "$say2"
+  printf '%04x\001%s0000' $(($(blen "$rep") + 5)) "$rep"; } > "$fb/canned"
+in_mg "$r8/pw" push canned:x main > "$r8/pw.out" 2>&1
+$GIT init -q -b main "$r8/src" && printf 'x\n' > "$r8/src/x" && in_git "$r8/src" add -A && in_git "$r8/src" commit -q -m Start
+(cd "$r8" && mg clone src dst > /dev/null 2>&1)
+in_git "$r8/src" branch "b${csi}x$eacute"
+(cd "$r8/dst" && mg fetch > "$r8/fetch.out" 2>&1)
+$GIT init -q -b main "$r8/ga" && printf '* filter=%s2J\n' "$csi" > "$r8/ga/.gitattributes" && in_git "$r8/ga" add -A && in_git "$r8/ga" commit -q -m Start
+mg clone "$r8/ga" "$r8/gac" > "$r8/ga.out" 2>&1
+$GIT init -q -b main "$r8/cp" && printf 'key AKIA%s\n' ABCDEFGHIJKLMNOP > "$r8/cp/n${csi}2J.txt" && in_git "$r8/cp" add -A && in_git "$r8/cp" commit -q -m Start
+in_mg "$r8/cp" check > "$r8/cp.out" 2>&1
+c1=$(cat "$r8/pw.out" "$r8/fetch.out" "$r8/ga.out" "$r8/cp.out" | LC_ALL=C tr -cd '\200\201\202\203\204\205\206\207\210\211\212\213\214\215\216\217\220\221\222\223\224\225\226\227\230\231\232\233\234\235\236\237' | wc -c)
+same "push report and band 2, a fetched branch, a clone notice and a check FAIL line show C1 and non-UTF-8 bytes as \\xHH" \
+	"0 1 1 1 1 1" "$c1 $(grep -c -F "main (\\xc2\\x9b2Jno\\x9bx$eacute)" "$r8/pw.out") $(grep -c -F "remote: hi \\xc2\\x9d0;t^G \\x9b $eacute" "$r8/pw.out") $(grep -c -F "b\\xc2\\x9bx$eacute -> origin/b\\xc2\\x9bx$eacute" "$r8/fetch.out") $(grep -c -F 'filter=\xc2\x9b2J' "$r8/ga.out") $(grep -c -F 'n\xc2\x9b2J.txt:1:' "$r8/cp.out")"
 test_regressions
 printf 'pass %d  fail %d\n' "$pass" "$fail"
 exit $((fail > 0))

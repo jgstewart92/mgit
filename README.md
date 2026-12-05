@@ -5,7 +5,7 @@ git's own repository format (SHA-1 objects, loose and packed, the index, refs, p
 a repository mgit makes is an ordinary git repository and git can take over at any point; mgit reads what git
 writes in the same way. It covers one person's work on one branch at a time, and moving that work to and from a
 server over ssh, https or a local path, for which it runs `ssh` and `curl` as child processes. This README describes
-mgit 6.2.1; `mgit --version` prints a build's version.
+mgit 6.2.3; `mgit --version` prints a build's version.
 
 ## What it is and isn't
 
@@ -19,17 +19,24 @@ and no server side. Every `mgit push` over ssh first runs a pre-push check on wh
 
 ## Building
 
-    cc -std=c23 -O2 -ffp-contract=off -Wall -Wextra -o mgit src/*.c
+mgit's SHA-1, zlib, CRC-32 and UTF-8 decoding come from three headers of
+[mathkit](https://github.com/jgstewart92/mathkit) 1.35.0, `mk_sha.h`, `mk_zlib.h` and `mk_text.h` (C only, nothing to
+link). Clone mathkit beside this folder, then build:
 
+    git clone https://github.com/jgstewart92/mathkit ../mathkit && git -C ../mathkit checkout -q v1.35.0
+    cc -std=c23 -O2 -ffp-contract=off -Wall -Wextra -I../mathkit/include -o mgit src/*.c
+
+- `-I../mathkit/include`: where those headers are. `test.sh` looks there too, or in the folder `MATHKIT` names.
 - `-std=c23`: the code is C23 and uses GCC's extensions (`__attribute__`, `__builtin_cpu_supports`, x86
   intrinsics); the compiler must accept `-std=c23`. `-ffp-contract=off` changes nothing (mgit does no floating-point
   arithmetic); it is there so the line is the one the test suite builds with.
 - Linux with glibc: the check's rules use glibc's regular expressions (`\b` among them), and the code uses
   `st_mtim`, `tm_gmtoff`, `mmap` and `mkstemp`.
-- On x86-64, SHA-1 uses the processor's SHA instructions where it has them; `-DMGIT_SHA1_PORTABLE` leaves them out.
+- On x86-64, SHA-1 uses the processor's SHA instructions where it has them; `-DMK_SHA_PORTABLE` leaves them out.
 - Where the shipped `check.conf` is read from is set at build time, `/usr/local/share/mgit/check.conf` by default:
 
-      cc -std=c23 -O2 -ffp-contract=off -DMGIT_CHECK_DEFAULT='"/usr/share/mgit/check.conf"' -o mgit src/*.c
+      cc -std=c23 -O2 -ffp-contract=off -I../mathkit/include -DMGIT_CHECK_DEFAULT='"/usr/share/mgit/check.conf"' \
+          -o mgit src/*.c
 
 To install, copy `mgit` to a directory on your `PATH` and `check.conf` to that path.
 
@@ -175,8 +182,9 @@ the exit status is 1 when anything failed.
   the usage does not allow.
 - Paths are printed in git's C-style quotes when they hold control, non-ASCII, `"` or `\` bytes (git's
   `core.quotePath`).
-- Text from elsewhere (a far side's messages and refusal reasons, names and lines from fetched objects) is printed
-  with control characters shown as `^X`, as git shows them, so it cannot drive the terminal.
+- Text from elsewhere (a far side's messages and refusal reasons, ref names, names and lines from fetched objects) is
+  printed with C0 control characters shown as `^X`, as git shows them, and C1 controls (U+0080 to U+009F) and bytes
+  that are not UTF-8 shown as `\xHH`, so it cannot drive the terminal. Valid UTF-8 is printed as it is.
 - Sizes in `check.conf` are bytes; dates in objects are seconds since 1970 with the author's zone, as git keeps them.
 
 ## Known limits
@@ -196,7 +204,7 @@ Refused:
   up to the end, a `:` or a `\`, also after any `\`), and a symlink named `.gitmodules` or `gitmod~1` to `gitmod~4`,
   its regular NTFS short names (in any case, then dots or spaces to the end). Commit skips them with a
   warning, as it skips a directory that holds its own `.git` and no tracked file; checkout and clone refuse a tree
-  that holds one. As with git on Linux, HFS+'s ignorable characters (`.g\u200cit`) and a symlink named
+  that holds one, and a tree that names one path as both a file and a folder. As with git on Linux, HFS+'s ignorable characters (`.g\u200cit`) and a symlink named
   `.gitattributes` are taken, though `git fsck --strict` on a receiving side refuses them. The hashed short names
   NTFS gives `.gitmodules` once four names share its first six letters are not refused.
 
@@ -211,9 +219,23 @@ Other limits:
   CPU in proportion to its depth times the pack's size: 8000 deltas take 5 s on an x86-64 desktop, where git
   index-pack takes 20 ms.
 - As with git, a small pack can state and build a large object: a 16 KB pack of one 16 MiB base and a delta of
-  copies builds 512 MiB (peak RSS 531 MiB, as git index-pack's).
+  copies builds 512 MiB (peak RSS 531 MiB, as git index-pack's). A stated size the entry's bytes cannot inflate to
+  (deflate gives at most 1032 bytes for each byte it reads) or a delta's instructions cannot give is refused as
+  corrupt before memory is taken for it.
 - A fetched pack not yet checked for connectivity, its idx while it is written, and a file checkout is writing under
   a temporary name are removed on exit, a die, SIGINT, SIGTERM or SIGHUP, not on SIGKILL or power loss.
+- Power loss: a command writes each new object under a temporary name with no flush of its own; one syncfs of the
+  file system then puts them all on disk, and only then are they renamed into place. A ref, the index or config is
+  renamed into place only after a syncfs has put its bytes and every object it may name on disk, a reflog line is
+  written only once the names of the objects it names are on disk, and a last syncfs comes before the command returns
+  (three for a commit of any size). So a repository reads as it was before the command or as it is after it, and what
+  a command did is on disk when it returns. A syncfs also waits for everything else not yet written to that file
+  system: other programs' files, and the working tree's when it shares it. Packs and their idx (fetch, gc) are flushed
+  file by file. An object held under its temporary name (`objects/xx/tmp_obj_*`) is removed on exit and a die; a
+  signal or a power cut can leave one, which git fsck passes over and git prune removes. init makes the repository in
+  `.git.mgit-init` and renames it to `.git` once it is whole (a later init takes up one left behind), and finishes a
+  `.git` that git does not take for a repository (no HEAD, an empty one, no objects or refs folder), as an init cut
+  short leaves.
 - https needs a curl that knows `--suppress-connect-headers` (7.54 or later, by curl's manual; tested with 8.23).
 - Packs over 2 GiB are untested.
 - A diff takes time in proportion to the two files' length times the number of changed lines, with no cost limit as
@@ -233,13 +255,13 @@ parts run against stand-in `ssh` and `curl` scripts that serve made-up hosts fro
 every other host, so nothing leaves the machine.
 
 A pass ends with `pass N  fail 0` and exit status 0; each failure prints a `FAIL` line, and the exit status is 1.
-`MGIT_TEST_ROWS=1` also prints every passing row; `MGIT_PORTABLE=/path` names a `-DMGIT_SHA1_PORTABLE` build for the
+`MGIT_TEST_ROWS=1` also prints every passing row; `MGIT_PORTABLE=/path` names a `-DMK_SHA_PORTABLE` build for the
 portable SHA-1 rows instead of building one. On an x86-64 desktop with git 2.56 it takes about a minute.
 
 It needs, outside the repo: git as `/usr/bin/git`, with `git-upload-pack` and `git-receive-pack`; a C compiler as
 `cc`, since some rows build small drivers around `src/`; and the usual GNU tools (coreutils, findutils, awk, sed,
-grep, diffutils, tar). One row inflates a 256 MiB blob under a 400 MB address-space limit, which an AddressSanitizer
-build cannot start under.
+grep, diffutils, tar). One row inflates a 256 MiB blob under a 400 MB address-space limit, and three read claimed
+sizes under a 64 MiB one; an AddressSanitizer build cannot start under either.
 
 A larger system test lives in `test/systest/`: a deterministic generator builds a synthetic repository of about 280
 commits (thousands of files, odd names, symlinks, binaries to 50 MiB, deltas, tags, merges), pushes it with mgit,
@@ -259,7 +281,10 @@ What it checks, by part:
   byte (`git diff --minimal`'s for generated code edits), between revisions too.
 - log over every parent, `--first-parent`, `-<n>`, `--since`, `--until`, `--format`, `--stat` and paths, against git's.
 - checkout: switching and detaching, carrying unrelated local changes over, refusing to overwrite a local change or
-  an untracked file or to write through a symlinked directory, and the notices clone also gives.
+  an untracked file or to write through a symlinked directory, and the notices clone also gives. Hostile trees, each
+  checked out twice in a row: a symlink to a folder outside followed by a file under its name, a chain of relative
+  symlinks leading out, a folder turned symlink and back, a tree naming a symlink and a file under it, a symlinked
+  `.gitmodules`, entries named `..` and `../z`, names with backslashes; nothing lands outside the work tree.
 - Identities as git writes them: crud trimmed, delimiters dropped, empty and missing values, `$EMAIL`.
 - Deflate: objects are Huffman-coded and git reads every one back; inflate refuses bad streams.
 - gc: one pack and idx v2 that `git verify-pack`, `index-pack`, `fsck` and `clone` accept.
@@ -273,7 +298,9 @@ What it checks, by part:
 - Refusals: SHA-256 repositories, credentials, other schemes, servers that are not smart HTTP, an occupied
   directory, and packs wrong in each way a far side could send them, none of which may leave a clone or move a ref.
 - Hostile input: bad symrefs and ref names from a far side, crafted objects, delta sizes and copy lengths at their
-  limits, delta cycles, chains and trees past the depth limits, and terminal escapes in what is printed.
+  limits, entries and deltas stating 4 GiB that their bytes cannot give (refused within 64 MiB), delta cycles, chains
+  and trees past the depth limits, and terminal escapes in what is printed (C0 and C1 controls, bytes that are not
+  UTF-8).
 - The portable SHA-1 rounds give git's ids too.
 - Commands cut short: held locks, writes that fail and SIGTERM at each step of a fetch, a checkout and gc leave nothing
   half-done; a ref the far side's report leaves out, or its ssh failing, fails the push; symlinks under `refs/` are
@@ -299,6 +326,23 @@ git-config(1) (the config file syntax).
 - Noll, Vo, Eastlake and Hansen, 2026, RFC 9923, "The FNV Non-Cryptographic Hash Algorithm" (FNV-1a, by Fowler,
   Noll and Vo, 1991).
 - Kounavis and Berry, 2005, "A Systematic Approach to Building High Performance Software-Based CRC Generators".
+- Yergeau, 2003, RFC 3629, "UTF-8, a transformation format of ISO 10646"; Ecma International, 1991, ECMA-48 5th
+  edition, "Control Functions for Coded Character Sets" (the C0 and C1 control sets).
+
+## Changes in 6.2.3
+
+Since 6.2.1, the last published version:
+
+- SHA-1, zlib and CRC-32 come from mathkit's headers (see Building); mgit's own copies are gone.
+- Power loss leaves a repository as it was before a command or as it is after it, and a command's work is on disk
+  when it returns (see Known limits); an init cut short is finished by the next one.
+- Text from elsewhere also shows C1 controls and bytes that are not UTF-8 as `\xHH`, ref names in push, fetch and
+  pull reports included.
+- A pack entry or delta stating a size its bytes or instructions cannot give is refused before memory is taken for
+  it.
+- checkout and clone refuse a tree that names one path as both a file and a folder, before writing anything.
+- `test.sh` has rows for hostile trees at checkout, claimed sizes and C1 controls, and finds mathkit through
+  `MATHKIT` or beside the folder.
 
 ## Licence
 

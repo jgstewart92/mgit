@@ -478,9 +478,14 @@ void config_append(const char *text)
 		buf_addc(&b, '\n');
 	buf_adds(&b, text);
 	write_all(fd, b.p, b.len, lock);
-	if (fsync(fd) || close(fd) || rename(lock, path))
+	if (close(fd))
+		die("cannot write %s: %s", path, strerror(errno));
+	disk_changed(lock);
+	disk_sync();
+	if (rename(lock, path))
 		die("cannot write %s: %s", path, strerror(errno));
 	lock_done(lock);
+	disk_changed(path);
 	buf_free(&b);
 	free(lock);
 	free(path);
@@ -615,7 +620,9 @@ void ref_lock(struct ref_lock *l, const char *name, const unsigned char *old_id,
 	sprintf(l->lock, "%s.lock", l->path);
 	for (p = l->path + strlen(git_dir) + 1; (p = strchr(p, '/')); p++) {
 		*p = 0;
-		if (mkdir(l->path, 0777) && errno != EEXIST)
+		if (!mkdir(l->path, 0777))
+			disk_changed(l->path);
+		else if (errno != EEXIST)
 			die("cannot create %s: %s", l->path, strerror(errno));
 		*p = '/';
 	}
@@ -640,11 +647,14 @@ void ref_commit(struct ref_lock *l, const char *value)
 {
 	write_all(l->fd, value, strlen(value), l->lock);
 	write_all(l->fd, "\n", 1, l->lock);
-	if (fsync(l->fd) || close(l->fd))
+	if (close(l->fd))
 		die("cannot write %s: %s", l->lock, strerror(errno));
+	disk_changed(l->lock);
+	disk_sync();	/* its bytes and every object written so far on disk, those objects in place */
 	if (rename(l->lock, l->path))
 		die("cannot rename %s: %s", l->lock, strerror(errno));
 	lock_done(l->lock);
+	disk_changed(l->path);
 	free(l->lock);
 	free(l->path);
 }
@@ -701,6 +711,8 @@ void reflog_append(const char *name, const unsigned char *old_id, const unsigned
 
 		*p = 0;
 		r = mkdir((char *)path.p, 0777);
+		if (!r)
+			disk_changed((char *)path.p);
 		*p = '/';
 		if (r && errno != EEXIST)
 			break;
@@ -708,6 +720,7 @@ void reflog_append(const char *name, const unsigned char *old_id, const unsigned
 	id_to_hex(old_id ? old_id : zero, oh);
 	id_to_hex(new_id, nh);
 	buf_printf(&line, "%s %s %.*s\t%s\n", oh, nh, (int)ident_len, ident, msg);
+	objects_on_disk();	/* the line names objects: their names on disk first, as a write is not ordered after names */
 	fd = open((char *)path.p, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
 	if (fd < 0) {
 		warning("cannot append to %s: %s", (char *)path.p, strerror(errno));
@@ -717,6 +730,7 @@ void reflog_append(const char *name, const unsigned char *old_id, const unsigned
 		warning("cannot append to %s: %s", (char *)path.p, strerror(errno));
 	if (close(fd))
 		warning("cannot write %s: %s", (char *)path.p, strerror(errno));
+	disk_changed((char *)path.p);
 out:
 	buf_free(&path);
 	buf_free(&line);

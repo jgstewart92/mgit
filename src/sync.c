@@ -211,6 +211,7 @@ int push_local(const char *dir, const char *branch)
 	unsigned char tip[20], old[20];
 	char *ref, *head, h1[41], h2[41];
 	int bare, have_old;
+	buf shown = { 0 };
 
 	src_dir = git_dir;
 	if (branch) {
@@ -240,12 +241,14 @@ int push_local(const char *dir, const char *branch)
 	git_dir = dst_dir;
 	ref_update(ref, tip, have_old ? old : NULL);
 	id_to_hex(tip, h2);
+	buf_add_masked(&shown, ref + 11);	/* a branch name may hold any byte but a C0 control */
 	if (have_old) {
 		id_to_hex(old, h1);
-		printf("%.7s..%.7s  %s -> %s\n", h1, h2, ref + 11, ref + 11);
+		printf("%.7s..%.7s  %s -> %s\n", h1, h2, (char *)shown.p, (char *)shown.p);
 	} else {
-		printf("* [new branch]  %s -> %s\n", ref + 11, ref + 11);
+		printf("* [new branch]  %s -> %s\n", (char *)shown.p, (char *)shown.p);
 	}
+	buf_free(&shown);
 	git_dir = src_dir;
 	return 0;
 }
